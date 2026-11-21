@@ -6,6 +6,10 @@
 # Example vpc.tf, instance.tf, network.tf, etc.
 # Terraform will process every .tf file so you can split as many files as you desire.
 
+# Implemented AWS SSO (best practice) to use AWS resources.
+# Added profile = "terraform-sso" on provider section in provider.tf file.
+# The session will expire each 1 hour, so you need reauthenticate with: aws sso login --profile terraform-sso
+
 
 # S3 bucket for static website hosting
 resource "aws_s3_bucket" "tf_s3_static_website" {
