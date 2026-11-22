@@ -1,7 +1,6 @@
 locals {
   s3_origin_id = "S3-${aws_s3_bucket.tf_s3_static_website.id}"
   http_error_codes  = [403, 404] # Add any other 4xx codes here (e.g., 400, 405)
-
   mime_types = {
     "html" = "text/html"
     "css"  = "text/css"
@@ -15,4 +14,5 @@ locals {
     "ico"  = "image/x-icon"
     "txt"  = "text/plain"
   }
+  is_windows = substr(pathexpand("~"), 0, 1) != "/"
 }

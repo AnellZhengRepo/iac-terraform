@@ -98,17 +98,40 @@ resource "aws_cloudfront_distribution" "tf_s3_distribution" {
   }
 }
 
-resource "terraform_data" "invalidate_cache" {
-  # Triggers whenever any file inside www/ is added, modified, or deleted
-  triggers_replace = [
-    sha1(join("", [for f in fileset("${path.module}/www", "**/*") : filemd5("${path.module}/www/${f}")]))
-  ]
+action "aws_cloudfront_create_invalidation" "invalidate_cache" {
+  config {
+    distribution_id = aws_cloudfront_distribution.tf_s3_distribution.id
+    paths           = ["/*"]
+  }
+}
 
-  # Runs the AWS CLI command to clear the CloudFront edge cache
-  provisioner "local-exec" {
-    command = "aws cloudfront create-invalidation --distribution-id ${aws_cloudfront_distribution.tf_s3_distribution.id} --paths \"/*\""
+resource "terraform_data" "website_sync_trigger" {
+  # Triggers whenever any file inside www/ is added, modified, or deleted
+  input = sha1(join("", [for f in fileset("${path.module}/www", "**/*") : filemd5("${path.module}/www/${f}")]))
+
+  lifecycle {
+    action_trigger {
+      events  = [after_create, after_update]
+      actions = [action.aws_cloudfront_create_invalidation.invalidate_cache]
+    }
   }
 
-  # Ensures files finish uploading to S3 before clearing the cache
   depends_on = [aws_s3_object.tf_s3_objects]
 }
+
+
+# resource "terraform_data" "invalidate_cache" {
+#   # Triggers whenever any file inside www/ is added, modified, or deleted
+#   triggers_replace = [
+#     sha1(join("", [for f in fileset("${path.module}/www", "**/*") : filemd5("${path.module}/www/${f}")]))
+#   ]
+
+#   # Runs the AWS CLI command to clear the CloudFront edge cache
+#   provisioner "local-exec" {
+#     interpreter = local.is_windows ? ["PowerShell", "-Command"] : ["/bin/sh", "-c"]
+#     command     = "aws cloudfront create-invalidation --distribution-id ${aws_cloudfront_distribution.tf_s3_distribution.id} --paths '/*' --profile ${var.aws_profile}"
+#   }
+
+#   # Ensures files finish uploading to S3 before clearing the cache
+#   depends_on = [aws_s3_object.tf_s3_objects]
+# }
