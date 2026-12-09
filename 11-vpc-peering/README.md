@@ -1,101 +1,166 @@
-# AWS Static Website Hosting with S3 & CloudFront (Terraform)
+# Multi-Region AWS VPC Peering with Zero-Trust Access (Terraform)
 
-This project provisions a secure, serverless static website on AWS using **Amazon S3** for private object storage and **Amazon CloudFront** for global HTTPS content delivery. It follows modern Terraform best practices, including modular file separation, remote state management, **AWS IAM Identity Center (SSO)** authentication, and **Terraform v1.14+ native Actions** for automated cache invalidations.
+This project provisions a bidirectional, cross-region **AWS VPC Peering** connection between **us-east-1 (Primary)** and **us-west-2 (Secondary)** using Terraform, implementing **Zero-Trust Security** and **Least-Privilege Networking** while remaining **Free-Tier friendly** by avoiding NAT Gateways.
 
 ---
 
 ## Architecture Diagram
 
-```mermaid
-flowchart TB
-    User([End User / Browser]) -->|HTTPS Request| CF[Amazon CloudFront Distribution]
-    
-    subgraph AWS["AWS Cloud (us-east-1)"]
-        CF -->|SigV4 Signed Request| OAC[Origin Access Control - OAC]
-        OAC -->|Authorized Read| S3[(Amazon S3 Bucket\nPrivate Website Assets)]
-        PAB[S3 Public Access Block\nAll Public Access Blocked] -.->|Protects| S3
-        Policy[S3 Bucket Policy\nAllows Only CloudFront ARN] -.->|Secures| S3
-        CF -.->|403 / 404 SPA Fallback| Index[/index.html - 200 OK/]
-    end
+```text
++---------------------------------------------------------------------------------------------------+
 
-    subgraph TF["Terraform Workflow (Local / CI)"]
-        Files[Local www/ Folder\nindex.html, style.css, script.js] -->|aws_s3_object| S3
-        Files -->|SHA1 Hash Trigger| Action[Native Terraform Action\naws_cloudfront_create_invalidation]
-        Action -->|Invalidate /*| CF
-        State[(S3 Remote Backend\nterraform.tfstate)] -.->|Tracks State| TF
-    end
+|                                         AWS CLOUD (GLOBAL)                                        |
+|                                                                                                   |
+|   +-------------------------------------------+   +-------------------------------------------+   |
+|   |        PRIMARY REGION (us-east-1)         |   |       SECONDARY REGION (us-west-2)        |   |
+|   |                                           |   |                                           |   |
+|   |  +-------------------------------------+  |   |  +-------------------------------------+  |   |
+|   |  |          VPC A (10.0.0.0/16)        |  |   |  |          VPC B (10.1.0.0/16)        |  |   |
+|   |  |                                     |  |   |  |                                     |  |   |
+|   |  |  +-------------------------------+  |  |   |  |  +-------------------------------+  |  |   |
+|   |  |  |   Public Subnet (10.0.1.0/24) |  |  |   |  |  |   Public Subnet (10.1.1.0/24) |  |  |   |
+|   |  |  |                               |  |  |   |  |  |                               |  |  |   |
+|   |  |  |  +-------------------------+  |  |  |   |  |  |  +-------------------------+  |  |  |   |
+|   |  |  |  |      EC2 Instance A     |  |  |  |   |  |  |  |      EC2 Instance B     |  |  |  |   |
+|   |  |  |  |     (Amazon Linux 2023) |  |  |  |   |  |  |  |     (Amazon Linux 2023) |  |  |  |   |
+|   |  |  |  |       Nginx (Port 80)   |  |  |  |   |  |  |  |       Nginx (Port 80)   |  |  |  |   |
+|   |  |  |  +------------+------------+  |  |  |   |  |  |  +------------+------------+  |  |  |   |
+|   |  |  |               |               |  |  |   |  |  |               |               |  |  |   |
+|   |  |  |        [Security Group]       |  |  |   |  |  |        [Security Group]       |  |  |   |
+|   |  |  |   IN:  TCP/80 & ICMP from     |  |  |   |  |  |   IN:  TCP/80 & ICMP from     |  |  |   |
+|   |  |  |        10.1.0.0/16 ONLY       |  |  |   |  |  |        10.0.0.0/16 ONLY       |  |  |   |
+|   |  |  |   OUT: 0.0.0.0/0 (All)        |  |  |   |  |  |   OUT: 0.0.0.0/0 (All)        |  |  |   |
+|   |  |  +---------------+---------------+  |  |   |  |  +---------------+---------------+  |  |   |
+|   |  |                  |                  |  |   |  |                  |                  |  |   |
+|   |  |         [Route Table A]             |  |   |  |         [Route Table B]             |  |   |
+|   |  |   • 10.0.0.0/16 -> Local            |  |   |  |   • 10.1.0.0/16 -> Local            |  |   |
+|   |  |   • 10.1.0.0/16 -> Peering (pcx)    |  |   |  |   • 10.0.0.0/16 -> Peering (pcx)    |  |   |
+|   |  |   • 0.0.0.0/0   -> IGW A            |  |   |  |   • 0.0.0.0/0   -> IGW B            |  |   |
+|   |  +--------+------------------+---------+  |   |  +---------+------------------+--------+  |   |
+|   |           |                  |            |   |            |                  |           |   |
+|   |     [Internet GW A]          +------------+---+------------+            [Internet GW B]   |   |
+|   |           |                         AWS Private Backbone                      |           |   |
+|   +-----------|----------------- (Cross-Region VPC Peering) ----------------------|-----------+   |
+|               |                                                                   |               |
+|               v                                                                   v               |
+|     Outbound Internet ONLY                                              Outbound Internet ONLY    |
+|   (Nginx install & SSM Agent)                                         (Nginx install & SSM Agent) |
++---------------------------------------------------------------------------------------------------+
+                 ^
+                 | HTTPS (No open inbound ports)
+                 |
+      [AWS Systems Manager (SSM)]
+     IAM Role: AmazonSSMManagedInstanceCore
 ```
 
 ---
 
-## How It Works
+```mermaid
+flowchart TB
+    %% Global Services & Operator
+    Operator(["👤 Admin / Operator<br/>(AWS Console or CLI)"])
+    SSM["🔐 AWS Systems Manager (SSM)<br/>IAM Role: AmazonSSMManagedInstanceCore<br/>(Keyless HTTPS Session — Port 22 Closed)"]
+    Internet(("🌐 Public Internet<br/>(Outbound ONLY for dnf & SSM)"))
 
-### 1. Private S3 Storage & Security Trio
-Rather than enabling S3 Static Website Hosting (which requires making the bucket public over HTTP), this setup locks down the bucket completely and serves content exclusively through CloudFront using three security resources:
-* **S3 Public Access Block (`aws_s3_bucket_public_access_block`):** Blocks all public ACLs and public bucket policies so direct S3 URLs cannot be accessed by the public.
-* **Origin Access Control (`aws_cloudfront_origin_access_control`):** Configures CloudFront to sign every request sent to S3 using AWS Signature Version 4 (`sigv4`).
-* **S3 Bucket Policy (`aws_s3_bucket_policy`):** Explicitly grants `s3:GetObject` permission **only** to the `https://amazonaws.com` service principal matching this specific CloudFront distribution ARN.
+    Operator -- "Start Session (HTTPS)" --> SSM
 
-### 2. Automated Website File Uploads
-* **Dynamic Object Sync (`aws_s3_object`):** Uses `fileset()` to recursively scan the `www/` directory, upload all assets (`index.html`, `style.css`, `script.js`), track file modifications via `filemd5()`, and assign proper `Content-Type` headers using a MIME-type lookup map in `locals.tf`.
+    %% Primary Region
+    subgraph PrimaryRegion ["Primary Region: us-east-1"]
+        subgraph VPCA ["VPC A: 10.0.0.0/16"]
+            IGWA["Internet Gateway A"]
+            subgraph SubnetA ["Public Subnet A: 10.0.1.0/24"]
+                EC2A["🖥️ EC2 Instance A (AL2023)<br/>Nginx (TCP/80)<br/>Private IP: 10.0.1.x"]
+                SGA["🛡️ Security Group A<br/>IN: TCP/80 & ICMP from 10.1.0.0/16 ONLY<br/>IN: 0.0.0.0/0 BLOCKED<br/>OUT: 0.0.0.0/0 Allowed"]
+                RTA["🧭 Route Table A<br/>• 10.0.0.0/16 → Local<br/>• 10.1.0.0/16 → Peering (pcx)<br/>• 0.0.0.0/0 → IGW A"]
+            end
+        end
+    end
 
-### 3. Global CDN & SPA Error Routing
-* **CloudFront Distribution (`aws_cloudfront_distribution`):** Serves the site globally over HTTPS (`redirect-to-https`) using the AWS-managed `Managed-CachingOptimized` cache policy (with Gzip/Brotli compression enabled).
-* **Dynamic Custom Error Responses:** Uses a `dynamic` block to intercept `403 Forbidden` and `404 Not Found` responses from S3 and return `/index.html` with a `200 OK` status—enabling client-side routing for Single Page Applications (SPAs).
+    %% Secondary Region
+    subgraph SecondaryRegion ["Secondary Region: us-west-2"]
+        subgraph VPCB ["VPC B: 10.1.0.0/16"]
+            IGWB["Internet Gateway B"]
+            subgraph SubnetB ["Public Subnet B: 10.1.1.0/24"]
+                EC2B["🖥️ EC2 Instance B (AL2023)<br/>Nginx (TCP/80)<br/>Private IP: 10.1.1.x"]
+                SGB["🛡️ Security Group B<br/>IN: TCP/80 & ICMP from 10.0.0.0/16 ONLY<br/>IN: 0.0.0.0/0 BLOCKED<br/>OUT: 0.0.0.0/0 Allowed"]
+                RTB["🧭 Route Table B<br/>• 10.1.0.0/16 → Local<br/>• 10.0.0.0/16 → Peering (pcx)<br/>• 0.0.0.0/0 → IGW B"]
+            end
+        end
+    end
 
-### 4. Cross-Platform Cache Invalidation (Terraform Native Action)
-* **Automated Cache Clearing (`action "aws_cloudfront_create_invalidation"`):** Computes a combined SHA1 fingerprint of all files in `www/`. Whenever any file is added, modified, or deleted, `terraform_data` triggers a native Terraform Action (`after_create` / `after_update`) to invalidate `/*` directly via the AWS API—eliminating OS-dependent `local-exec` shell scripts.
+    %% Peering Connection
+    Peering{{"🔗 Cross-Region VPC Peering (pcx)<br/>AWS Private Backbone (Bidirectional)"}}
+
+    %% Connections - Primary
+    EC2A --- SGA
+    SGA --- RTA
+    RTA -- "0.0.0.0/0 (Outbound)" --> IGWA
+    IGWA --> Internet
+
+    %% Connections - Secondary
+    EC2B --- SGB
+    SGB --- RTB
+    RTB -- "0.0.0.0/0 (Outbound)" --> IGWB
+    IGWB --> Internet
+
+    %% Peering Traffic Flow
+    RTA <-- "10.1.0.0/16 ↔ 10.0.0.0/16<br/>(HTTP / ICMP)" --> Peering
+    Peering <-- "10.0.0.0/16 ↔ 10.1.0.0/16<br/>(HTTP / ICMP)" --> RTB
+
+    %% SSM Agent Outbound Polling
+    SSM -. "Outbound HTTPS via IGW" .- IGWA
+    SSM -. "Outbound HTTPS via IGW" .- IGWB
+
+    %% Styling
+    classDef vpc fill:#f0f7ff,stroke:#0066cc,stroke-width:2px;
+    classDef subnet fill:#ffffff,stroke:#3399ff,stroke-dasharray: 5 5;
+    classDef sg fill:#fff5f5,stroke:#cc0000,stroke-width:1.5px;
+    classDef peering fill:#f3e8ff,stroke:#7e22ce,stroke-width:2px;
+    classDef ssm fill:#ecfdf5,stroke:#059669,stroke-width:2px;
+
+    class VPCA,VPCB vpc;
+    class SubnetA,SubnetB subnet;
+    class SGA,SGB sg;
+    class Peering peering;
+    class SSM ssm;
+```
+
+---
+
+## Security & Architectural Highlights
+
+1. **Zero Open Inbound Internet Ports (`0.0.0.0/0` Blocked):** Security groups block all inbound public traffic, relying on stateful default-deny rules while using Internet Gateways strictly for outbound package installation and SSM registration.
+2. **Keyless Access via AWS Systems Manager (SSM):** Replaces static SSH keys and Port 22 exposure with the `AmazonSSMManagedInstanceCore` IAM role via an Instance Profile.
+3. **Least-Privilege Cross-VPC Firewall Rules:** Inbound security group rules are restricted strictly to **TCP Port 80 (HTTP)** and **ICMP (Ping)** scoped to peer CIDR blocks (`10.0.0.0/16` ↔ `10.1.0.0/16`).
+4. **Decoupled Route & State Management:** Uses standalone `aws_route` resources alongside an encrypted S3 backend with native locking (`use_lockfile = true`).
 
 ---
 
 ## Project Structure
 
-```text
-10-static-website/
-├── www/                  # Static website source files (HTML, CSS, JS)
-├── backend.tf            # Remote S3 backend configuration with state locking
-├── data.tf               # IAM policy document for CloudFront-to-S3 access
-├── locals.tf             # Origin ID, MIME types map, SPA error codes, managed policy ID
-├── main.tf               # S3 bucket, security policies, CloudFront distribution & invalidation action
-├── output.tf             # Outputs live CloudFront URL, distribution ID, and S3 bucket name
-├── provider.tf           # AWS provider configuration
-└── variables.tf          # Configurable input variables (region, bucket prefix, price class, tags)
-```
+* `backend.tf`: Remote S3 state storage with native `.tflock` locking.
+* `versions.tf` & `provider.tf`: Terraform CLI, AWS provider constraints, and aliased regional providers (`aws.primary`, `aws.secondary`).
+* `variables.tf`, `locals.tf`, & `data.tf`: Configuration variables, dynamic CIDR math, tagging, and Amazon Linux 2023 AMI lookups.
+* `vpc.tf`, `peering.tf`, & `security.tf`: VPCs, public subnets, Internet Gateways, cross-region peering configuration, IAM roles, and security groups.
+* `compute.tf` & `outputs.tf`: EC2 bootstrap scripts (Nginx) and connection/verification output commands.
 
 ---
 
-## Prerequisites & Usage
+## Prerequisites & Deployment
 
-### Prerequisites
-* **Terraform:** `v1.14.0+` (Required for native `action` blocks)
-* **AWS Provider:** `v6.0+`
-* **AWS Authentication:** Configured via **AWS IAM Identity Center (SSO)** (`AWS_PROFILE` environment variable) or IAM Role credentials.
+* **Prerequisites:** Terraform `>= 1.6.0`, configured AWS CLI/SSO, an existing S3 state bucket in `us-east-1`, and appropriate IAM permissions.
+* **Deployment:**
+  ```bash
+  aws sso login
+  terraform init
+  terraform validate
+  terraform apply -auto-approve
+  ```
+* **Verification:** Connect to EC2 instances via AWS SSM Session Manager and test cross-region connectivity (`ping` and `curl` over private IPs).
+* **Cleanup:** Run `terraform destroy -auto-approve` to tear down resources and prevent ongoing charges.
 
-### Deployment Steps
-
-1. **Authenticate via AWS SSO:**
-   ```bash
-   aws sso login
-   ```
-
-2. **Initialize Terraform:**
-   ```bash
-   terraform init
-   ```
-
-3. **Preview Execution Plan:**
-   ```bash
-   terraform plan
-   ```
-
-4. **Deploy Infrastructure & Upload Website:**
-   ```bash
-   terraform apply
-   ```
-   Once complete, copy the **`website_url`** output (e.g., `https://cloudfront.net`) and open it in your browser.
-
-5. **Clean Up Resources:**
-   To avoid ongoing storage or request charges after testing, destroy all provisioned resources:
-   ```bash
-   terraform destroy
-   ```
+<FollowUp>
+Would you like me to:
+* Generate a **Mermaid.js diagram** version as well (which GitHub renders natively as an interactive visual chart inside `README.md`)
+* Or help write a concise **Git commit message** for pushing this project to your repository?
+</FollowUp>
