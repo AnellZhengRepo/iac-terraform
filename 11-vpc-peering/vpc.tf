@@ -25,11 +25,13 @@ resource "aws_route_table" "rt_a" {
   provider = aws.primary
   vpc_id   = aws_vpc.vpc_a.id
   tags     = { Name = "${local.project_name}-rt-a" }
+}
 
-  route {
-    cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.igw_a.id
-  }
+resource "aws_route" "rt_a_igw" {
+  provider               = aws.primary
+  route_table_id         = aws_route_table.rt_a.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = aws_internet_gateway.igw_a.id
 }
 
 resource "aws_route_table_association" "rta_a" {
@@ -65,11 +67,13 @@ resource "aws_route_table" "rt_b" {
   provider = aws.secondary
   vpc_id   = aws_vpc.vpc_b.id
   tags     = { Name = "${local.project_name}-rt-b" }
+}
 
-  route {
-    cidr_block = "0.0.0.0/0"
-    gateway_id = aws_internet_gateway.igw_b.id
-  }
+resource "aws_route" "rt_b_igw" {
+  provider               = aws.secondary
+  route_table_id         = aws_route_table.rt_b.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = aws_internet_gateway.igw_b.id
 }
 
 resource "aws_route_table_association" "rta_b" {
